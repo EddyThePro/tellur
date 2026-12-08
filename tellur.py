@@ -9,7 +9,7 @@ See README.md for setup, configuration, and troubleshooting.
 
 from __future__ import annotations
 
-__version__ = "2.7.6"
+__version__ = "2.7.7"
 APP_NAME = "Tellur"
 # Windows Task Scheduler task that launches Tellur elevated (no UAC prompt).
 # Optional: installs that never created the task keep the legacy Run-key path.
@@ -185,9 +185,15 @@ MIC_WATCHDOG_INTERVAL_SEC = 1.0
 # default mic or a hot-plugged device; PortAudio caches both at init).
 MIC_REINIT_MIN_INTERVAL_SEC = 5.0
 # While the mic can't be opened at all (headset switched off, nothing plugged
-# in) the holder retries with a doubling delay: 5 s, 10 s, 20 s ... up to the
-# cap. A change of the Windows default mic, a new device choice or a failed
-# press cuts the wait short, so a returning mic is still picked up at once.
+# in) the holder retries in two gears. Fast: every MIC_RETRY_FAST_SEC for
+# MIC_RETRY_FAST_WINDOW_SEC after any sign of life (the first failure, Windows
+# reporting a mic again or a different one, a new device choice, a press).
+# A Bluetooth endpoint shows up in Windows a few seconds before it can be
+# opened, so one retry at that moment is not enough (2.7.6 did exactly that
+# and then waited a full minute). Slow: once the window passes with nothing
+# new, a doubling delay of 5 s, 10 s, 20 s ... up to the cap.
+MIC_RETRY_FAST_SEC = 2.0
+MIC_RETRY_FAST_WINDOW_SEC = 30.0
 MIC_RETRY_BASE_SEC = 5.0
 MIC_RETRY_MAX_SEC = 60.0
 MAX_RECORDING_SECONDS = 300   # 5 minutes — hard cap to prevent unbounded RAM
@@ -2358,6 +2364,8 @@ class AudioRecorder:
         self._last_held_cb = 0.0
         self._held_fail_logged = False
         self._held_fail_count = 0
+        self._held_slow_count = 0
+        self._held_signal_at = 0.0
         self._held_fail_since = 0.0
         self._held_fail_default_id: str | None = None
         self._held_fail_device: int | None = None
@@ -2500,9 +2508,7 @@ class AudioRecorder:
             if self._monitor_wanted:
                 self.start_monitor(_internal=True)
             if self._always_open:
-                # The user wants the mic now: skip the holder's retry backoff.
-                self._held_retry_at = 0.0
-                self._watchdog_wake.set()
+                self._retry_now()   # the user wants the mic now
             raise
         self._stream = stream
         log_audio.debug("recording started (device=%s gain=%.2f, opened in %d ms)",
@@ -2533,6 +2539,10 @@ class AudioRecorder:
         # Bring the monitor back if the panel still wants it.
         if self._monitor_wanted and not self._always_open:
             self.start_monitor(_internal=True)
+        if source == "cold" and self._always_open and frames:
+            # This press had to open the mic itself and got audio, so the mic
+            # is there: have the holder take it back before the next press.
+            self._retry_now()
         if source == "cold" and first_ms is not None and first_ms > 300:
             log_audio.info(
                 "mic took %d ms to deliver audio after the press — words spoken "
@@ -2652,18 +2662,30 @@ class AudioRecorder:
         if self._recording:
             return      # never touch streams mid-dictation
         now = time.monotonic()
+        fast = False
         if self._held is None and self._held_fail_count:
-            # The mic is unavailable. Retry at once when the configured device
-            # or the Windows default mic is no longer the one that failed;
-            # otherwise wait out the backoff. Without this a missing mic meant
-            # an open attempt every second and a PortAudio re-init every 5 s
-            # for as long as it stayed away (17,000 a day).
-            changed = self._device != self._held_fail_device
-            if not changed and self._device is None:
-                changed = default_capture_endpoint_id() != self._held_fail_default_id
-            if not changed and now < self._held_retry_at:
+            # The mic is unavailable. Any sign of life starts a window of
+            # fast retries; without one, wait out the backoff. (2.7.5 opened
+            # every second and re-initialised PortAudio every 5 s for as long
+            # as the mic stayed away: 17,000 re-inits a day.)
+            cur = default_capture_endpoint_id() if self._device is None else None
+            if self._device != self._held_fail_device:
+                self._held_fail_device = self._device
+                self._held_fail_default_id = cur
+                self._retry_now(wake=False)
+            elif cur != self._held_fail_default_id:
+                was, self._held_fail_default_id = self._held_fail_default_id, cur
+                if cur is None:
+                    log_audio.info("Windows reports no microphone — waiting for one")
+                else:
+                    log_audio.info("Windows reports a microphone %s — reopening",
+                                   "again" if was is None else "change")
+                    self._retry_now(wake=False)
+            fast = now - self._held_signal_at < MIC_RETRY_FAST_WINDOW_SEC
+            if now < self._held_retry_at:
                 return
-            if self._want_reinit and now - self._last_reinit < MIC_REINIT_MIN_INTERVAL_SEC:
+            gap = MIC_RETRY_FAST_SEC if fast else MIC_REINIT_MIN_INTERVAL_SEC
+            if self._want_reinit and now - self._last_reinit < gap:
                 return      # retry on a fresh device list, not a stale one
         reinit = self._want_reinit
         if self._device is None and self._held is not None:
@@ -2690,12 +2712,21 @@ class AudioRecorder:
                 reinit = True   # the device most likely went away
         self._close_held()
         if reinit:
-            self._reinit_portaudio()
+            self._reinit_portaudio(MIC_RETRY_FAST_SEC if fast else MIC_REINIT_MIN_INTERVAL_SEC)
         self._open_held()
 
-    def _reinit_portaudio(self) -> bool:
+    def _retry_now(self, *, wake: bool = True) -> None:
+        """A sign that the missing mic may be back: retry immediately and keep
+        retrying fast for a while. No-op while the held stream is fine."""
+        self._held_signal_at = time.monotonic()
+        self._held_slow_count = 0
+        self._held_retry_at = 0.0
+        if wake:
+            self._watchdog_wake.set()
+
+    def _reinit_portaudio(self, min_gap: float = MIC_REINIT_MIN_INTERVAL_SEC) -> bool:
         now = time.monotonic()
-        if now - self._last_reinit < MIC_REINIT_MIN_INTERVAL_SEC:
+        if now - self._last_reinit < min_gap:
             return False
         if self._stream is not None or self._monitor_stream is not None:
             return False
@@ -2753,13 +2784,20 @@ class AudioRecorder:
             now = time.monotonic()
             if not self._held_fail_count:
                 self._held_fail_since = now
+                self._held_signal_at = now      # a fresh outage starts fast
+                self._held_slow_count = 0
+            elif now - self._held_signal_at < MIC_RETRY_FAST_WINDOW_SEC:
+                log_audio.debug("mic still unavailable (%s)", e)
             self._held_fail_count += 1
             self._held_fail_default_id = default_id
             self._held_fail_device = self._device
-            self._held_retry_at = now + min(
-                MIC_RETRY_MAX_SEC,
-                MIC_RETRY_BASE_SEC * 2 ** min(self._held_fail_count - 1, 10),
-            )
+            if now - self._held_signal_at < MIC_RETRY_FAST_WINDOW_SEC:
+                delay = MIC_RETRY_FAST_SEC
+            else:
+                delay = min(MIC_RETRY_MAX_SEC,
+                            MIC_RETRY_BASE_SEC * 2 ** min(self._held_slow_count, 10))
+                self._held_slow_count += 1
+            self._held_retry_at = now + delay
             self._want_reinit = True
             return
         now = time.monotonic()

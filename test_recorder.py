@@ -1,4 +1,4 @@
-"""Offline checks for AudioRecorder's always-open mode (v2.7.5, retry backoff v2.7.6).
+"""Offline checks for AudioRecorder's always-open mode (v2.7.5, missing-mic retries v2.7.7).
 
 PortAudio is replaced with a fake whose streams are driven by hand, so these
 run without a microphone: pre-roll seeding, the tap gate, held -> per-press
@@ -95,6 +95,8 @@ t.default_capture_endpoint_id = lambda: DEFAULT_ID[0]
 t.MIC_WATCHDOG_INTERVAL_SEC = 0.05
 t.MIC_STALL_SECONDS = 0.3
 t.MIC_REINIT_MIN_INTERVAL_SEC = 0.0
+t.MIC_RETRY_FAST_SEC = 0.05
+t.MIC_RETRY_FAST_WINDOW_SEC = 0.2
 t.MIC_RETRY_BASE_SEC = 0.05
 t.MIC_RETRY_MAX_SEC = 0.2
 
@@ -200,23 +202,35 @@ FakeStream.fail_open = False
 check("held stream comes back once the device does", wait_for(lambda: len(live(rec)) == 1))
 held = live(rec)[0]
 
-# --- a mic that stays away is retried with a backoff (v2.7.6) -----------------
-# Before: an open attempt every watchdog tick and a PortAudio re-init every
-# 5 s for as long as the mic was gone.
-t.MIC_RETRY_BASE_SEC = 0.4
+# --- a mic that stays away: fast retries, then a backoff (v2.7.6 / v2.7.7) -----
+# 2.7.5: an open attempt every tick and a PortAudio re-init every 5 s for as
+# long as the mic was gone. 2.7.6: backoff, but one early retry when the mic
+# reappeared and then up to a minute of waiting. 2.7.7: any sign of life opens
+# a window of fast retries.
+def waiting(rec, at_least=1.0):
+    return rec._held is None and rec._held_retry_at - time.monotonic() > at_least
+
+
+t.MIC_RETRY_FAST_SEC = 0.1
+t.MIC_RETRY_FAST_WINDOW_SEC = 0.4
+t.MIC_RETRY_BASE_SEC = 2.0
 t.MIC_RETRY_MAX_SEC = 30.0
 FakeStream.fail_open = True
+attempts = FakeStream.attempts
 held.active = False
 check("held stream gone again", wait_for(lambda: rec._held is None and rec._held_fail_count >= 1))
+check("a fresh outage is retried fast at first",
+      wait_for(lambda: FakeStream.attempts - attempts >= 3, timeout=0.6),
+      FakeStream.attempts - attempts)
+check("then it settles into the backoff", wait_for(lambda: waiting(rec)))
 attempts, inits = FakeStream.attempts, FakeSD.inits
-time.sleep(1.0)     # 20 watchdog ticks; backoff 0.4 s then 0.8 s allows 2
-check("missing mic: open attempts are backed off",
-      FakeStream.attempts - attempts <= 2, FakeStream.attempts - attempts)
-check("missing mic: PortAudio re-inits are backed off",
-      FakeSD.inits - inits <= 2, FakeSD.inits - inits)
+time.sleep(1.0)     # 20 watchdog ticks
+check("missing mic: no open attempts while backing off",
+      FakeStream.attempts == attempts, FakeStream.attempts - attempts)
+check("missing mic: no PortAudio re-inits while backing off",
+      FakeSD.inits == inits, FakeSD.inits - inits)
 
-# A press while the mic is away fails as before, and skips the wait.
-wait_for(lambda: rec._held_retry_at - time.monotonic() > 1.0)
+# A press while the mic is away fails as before, and puts the holder in fast gear.
 attempts = FakeStream.attempts
 try:
     rec.start()
@@ -224,24 +238,48 @@ try:
 except RuntimeError:
     raised = True
 check("press without a mic still raises", raised and not rec._recording)
-check("failed press makes the holder retry at once",
-      wait_for(lambda: FakeStream.attempts - attempts >= 2, timeout=0.5),
+check("failed press: the holder retries fast, more than once",
+      wait_for(lambda: FakeStream.attempts - attempts >= 4, timeout=0.6),
       FakeStream.attempts - attempts)
+check("back to waiting", wait_for(lambda: waiting(rec)))
 
-# Windows reports a different default mic -> immediate retry, no waiting.
-wait_for(lambda: rec._held_retry_at - time.monotonic() > 1.0)
+# Windows reports the mic again, but it can't be opened yet (Bluetooth): the
+# holder must keep trying, not give up after one attempt. This is the 2.7.6 bug.
 rec.set_device(None)
-wait_for(lambda: rec._held_fail_device is None and rec._held_retry_at - time.monotonic() > 1.0)
-FakeStream.fail_open = False
+wait_for(lambda: rec._held_fail_device is None and waiting(rec), timeout=3.0)
+DEFAULT_ID[0] = None
+time.sleep(0.2)
+check("mic gone from Windows: still waiting, no burst", waiting(rec, 0.5))
 attempts = FakeStream.attempts
-time.sleep(0.3)
-check("same default mic: still waiting out the backoff",
-      FakeStream.attempts == attempts and len(live(rec)) == 0)
 DEFAULT_ID[0] = "endpoint-D"
-check("default mic change ends the wait immediately",
-      wait_for(lambda: len(live(rec)) == 1, timeout=0.5))
+time.sleep(0.25)
+n_early = FakeStream.attempts - attempts
+check("mic reappears but isn't ready: retried repeatedly", n_early >= 2, n_early)
+FakeStream.fail_open = False
+check("and picked up as soon as it opens",
+      wait_for(lambda: len(live(rec)) == 1, timeout=0.3))
 check("fail streak cleared once the mic is back", rec._held_fail_count == 0)
 held = live(rec)[0]
+
+# No signal from Windows at all, but a press manages to open the mic itself:
+# the holder takes the mic back right after that dictation.
+FakeStream.fail_open = True
+held.active = False
+wait_for(lambda: waiting(rec), timeout=3.0)
+FakeStream.fail_open = False
+rec.start()
+cold = FakeStream.opened[-1]
+check("held stream away -> this press opens the mic itself", cold.callback == rec._callback)
+cold.feed(0.3, 30)
+time.sleep(0.2)
+check("holder leaves the mic alone during that dictation", rec._held is None)
+audio = rec.stop()
+check("that dictation has its audio", audio.size == 30 * BLOCK, audio.size)
+check("holder takes the mic back right after a press that worked",
+      wait_for(lambda: len(live(rec)) == 1, timeout=0.5))
+held = live(rec)[0]
+t.MIC_RETRY_FAST_SEC = 0.05
+t.MIC_RETRY_FAST_WINDOW_SEC = 0.2
 t.MIC_RETRY_BASE_SEC = 0.05
 t.MIC_RETRY_MAX_SEC = 0.2
 

@@ -2,6 +2,21 @@
 
 All notable changes to Tellur are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [2.7.7] — 2026-12-08
+
+### A returning Bluetooth mic is picked up right away again
+
+**Symptom:** after the headset had dropped out and come back, pressing the hotkey was slow to start listening and lost the first words, for minutes. This was a regression in 2.7.6, on the same day.
+
+**Cause:** 2.7.6 stopped Tellur from retrying a missing mic every second and waited with a growing delay instead, retrying early only when Windows reported a mic again. A Bluetooth headset shows up in Windows a few seconds before its mic can actually be opened. That one early retry failed, and Tellur then sat out the rest of its wait (up to a minute, and longer when a dictation was in progress at the time). Every press in between opened the mic itself, the slow way: 0.8 s to open and about 1.5 s to the first audio. From the log: mic lost at 14:42:15, usable again by 14:45:10, held open again only at 14:46:02.
+
+**Fix:** retries now run in two gears.
+- **Fast:** every 2 s for 30 s after any sign of life: the first failure, Windows reporting a mic again or a different one, a new mic picked in Settings, or a press.
+- **Slow:** once 30 s pass with nothing new, the 2.7.6 delays apply (5 s, 10 s, 20 s, 40 s, then every 60 s), so a headset that is off overnight still costs almost nothing.
+- **A press that works is a sign of life too.** If a press had to open the mic itself and got audio, the holder takes the mic back as soon as that dictation ends, so only that one press is slow.
+- Failed retries during the fast window are logged with the error, so the next incident can be read from the log.
+- `test_recorder.py` reproduces the 2.7.6 failure (mic reported but not yet openable) and covers both gears: 48 checks.
+
 ## [2.7.6] — 2026-12-08
 
 ### A missing microphone no longer keeps Tellur busy
