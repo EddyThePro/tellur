@@ -2,6 +2,30 @@
 
 All notable changes to Tellur are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [2.7.6] — 2026-12-08
+
+### A missing microphone no longer keeps Tellur busy
+
+**Symptom:** none you could see. Found in the log: `PortAudio re-initialised` 43,292 times in four days, 14,539 of them on one day. The 6 MB of rotating log that normally holds weeks of history held barely four days.
+
+**Cause:** with **Keep microphone open** on, the background holder reopens the mic when it goes away. When the mic stayed away (a Bluetooth headset switched off overnight, and no other mic to fall back to) it tried to open the stream every second and re-initialised PortAudio every 5 seconds, for as long as the headset was off.
+
+**Fix:**
+- A mic that can't be opened is retried with a doubling delay: 5 s, 10 s, 20 s, 40 s, then every 60 s. Each retry after the first is silent in the log.
+- The wait is cut short the moment something changes: Windows reports a different default mic (a headset coming back does this), you pick another mic in Settings, or you press the hotkey. So a returning mic is still picked up within a second or two, as before.
+- The log says when it recovers: `microphone is back after N s (M failed attempts)`.
+- New checks in `test_recorder.py` (40 in total): attempts and re-inits are bounded while the mic is away, a failed press ends the wait, and a default-mic change ends the wait.
+
+### Models: still current
+
+Checked again on 2026-12-08. Whisper: nothing newer than `large-v3-turbo` and `distil-large-v3.5`; faster-whisper 1.2.1 is still the latest release. ElevenLabs: `scribe_v3` is still the newest batch model, and ElevenLabs now routes the old `scribe_v1` ids to it. Their changelog since 2.7.4 has no change to the request Tellur sends.
+
+### Libraries
+
+CTranslate2 4.9.0 → 4.9.2. Version 4.9.1 added RTX 50-series (Blackwell) targets to its CUDA 12 builds, so `requirements.txt` now asks for 4.9.2 or newer and the launcher installs it on the next start. Tested in a fresh environment first: all 20 recordings in the debug buffer decode to identical text, with both cuDNN 9.28 and 9.29.
+
+Looked at and left alone: CTranslate2's flash-attention option (not available in the Windows build), and patch releases of cuDNN (9.29), huggingface_hub, PyAV and Qt, which contain nothing Tellur uses differently.
+
 ## [2.7.5] — 2026-11-25
 
 ### Recording starts the instant you press the hotkey
